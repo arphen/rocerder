@@ -1,0 +1,80 @@
+#root {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 2rem;
+  text-align: center;
+  width: 100%;
+}
+
+.app-container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 80vh;
+  transition: background-color 0.3s;
+  border-radius: 8px;
+  padding: 20px;
+  width: 100%;
+}
+
+.app-container.recording {
+  background-color: #3e2723; /* Dark Red tint */
+  box-shadow: 0 0 20px #d32f2f;
+}
+
+.app-container.looping {
+  background-color: #1b5e20; /* Dark Green tint */
+  box-shadow: 0 0 20px #2e7d32;
+}
+
+.controls {
+  display: flex;
+  gap: 15px;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+button {
+  font-size: 1.2rem;
+  padding: 10px 20px;
+  cursor: pointer;
+  background-color: #444;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  transition: background-color 0.2s;
+}
+
+button:hover {
+  background-color: #666;
+  border-color: transparent;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background-color: #333;
+}
+
+button.recording {
+  background-color: #d32f2f;
+}
+
+canvas {
+  background-color: #000;
+  border-radius: 4px;
+  width: 100%;
+  max-width: 800px;
+  height: 200px;
+  border: 1px solid #333;
+  margin-top: 20px;
+}
+
+.status {
+  margin-top: 15px;
+  color: #ccc;
+  font-size: 1rem;
+  font-weight: bold;
+}
