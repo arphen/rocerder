@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Guitar Audio Looper</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #1a1a1a;
+            color: #eee;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+        }
+
+        h1 {
+            margin-bottom: 20px;
+        }
+
+        .controls {
+            display: flex;
+            gap: 15px;
+            margin-bottom: 20px;
+        }
+
+        button {
+            font-size: 1.2rem;
+            padding: 10px 20px;
+            cursor: pointer;
+            background-color: #444;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            transition: background-color 0.2s;
+        }
+
+        button:hover {
+            background-color: #666;
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        #recordBtn.recording {
+            background-color: #d32f2f;
+        }
+
+        canvas {
+            background-color: #000;
+            border-radius: 4px;
+            width: 80%;
+            max-width: 600px;
+            height: 150px;
+            border: 1px solid #333;
+        }
+
+        .status {
+            margin-top: 10px;
+            color: #aaa;
+            font-size: 0.9rem;
+        }
+
+        /* Phase 4: State Classes */
+        body.recording-state {
+            background-color: #3e2723; /* Dark Red tint */
+        }
+        body.looping-state {
+            background-color: #1b5e20; /* Dark Green tint */
+        }
+    </style>
+</head>
+<body>
+
+    <h1>Guitar Looper</h1>
+
+    <div class="controls">
+        <button id="recordBtn">Record (Space)</button>
+        <button id="stopBtn" disabled>Stop/Loop (Space)</button>
+        <button id="clearBtn" disabled>Clear (Esc)</button>
+    </div>
+
+    <canvas id="visualizer"></canvas>
+    <div class="status" id="statusMessage">Ready (Click Record to start mic)</div>
+
+    <script>
+        // Phase 3: Looper & Playback
+        const recordBtn = document.getElementById('recordBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const clearBtn = document.getElementById('clearBtn');
+        const canvas = document.getElementById('visualizer');
+        const canvasCtx = canvas.getContext('2d');
+        const statusMessage = document.getElementById('statusMessage');
+
+        let audioContext;
+        let mediaStream;
+        let analyser;
+        let source;
+        let recorderNode; // ScriptProcessorNode for recording
+        let audioChunks = []; // Store raw audio data
+        let recordedBuffer = null; // Final AudioBuffer
+        let loopSource = null; // AudioBufferSourceNode for playback
+        let animationId;
+        let isLooping = false;
+        let isRecording = false;
+
+        async function initAudio() {
+            if (!audioContext) {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            }
+            if (audioContext.state === 'suspended') {
+                await audioContext.resume();
+            }
+        }
+
+        async function startRecording() {
+            if (isRecording || isLooping) return; // Prevent multiple states
+            
+            try {
+                await initAudio();
+                statusMessage.textContent = "Requesting microphone access...";
+                
+                // 1. Get Mic Stream
+                mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                statusMessage.textContent = "Recording...";
+                
+                // 2. Clear old data AND Reset state
+                audioChunks = [];
+                recordedBuffer = null;
+                isRecording = true;
+                document.body.classList.add('recording-state');
+                document.body.classList.remove('looping-state'); // Ensure green is off
+
+                // 3. Create nodes
+                source = audioContext.createMediaStreamSource(mediaStream);
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 2048;
+
+                // Create a ScriptProcessorNode with a bufferSize of 4096 and a single input and output channel
+                // Deprecated but easiest for single-file prototyping without external worklet files
+                recorderNode = audioContext.createScriptProcessor(4096, 1, 1);
+
+                // 4. Handle audio processing
+                recorderNode.onaudioprocess = (e) => {
+                    if (!isRecording) return;
+                    const inputBuffer = e.inputBuffer;
+                    const inputData = inputBuffer.getChannelData(0);
+                    // Clone the data since inputBuffer is reused
+                    audioChunks.push(new Float32Array(inputData));
+                };
+
+                // 5. Connect graph
+                source.connect(analyser);
+                source.connect(recorderNode);
+                
+                const muteNode = audioContext.createGain();
+                muteNode.gain.value = 0;
+                recorderNode.connect(muteNode);
+                muteNode.connect(audioContext.destination);
+                
+                drawVisualizer();
+                
+                // Update UI
+                recordBtn.classList.add('recording');
+                recordBtn.disabled = true;
+                stopBtn.disabled = false;
+                clearBtn.disabled = true;
+
+            } catch (err) {
+                console.error('Error accessing microphone:', err);
+                statusMessage.textContent = "Error: Could not access microphone. " + err.message;
+            }
+        }
+
+        function stopRecording() {
+            if (!isRecording) return;
+            
+            isRecording = false;
+            document.body.classList.remove('recording-state');
+
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(track => track.stop());
+                mediaStream = null;
+            }
+            if (recorderNode) {
+                recorderNode.disconnect();
+                recorderNode = null;
+            }
+            if (source) {
+                source.disconnect();
+            }
+            // Keep visualizer running or stopping? loop will restart it.
+            
+            // Convert chunks to AudioBuffer
+            if (audioChunks.length > 0) {
+                const bufferLength = audioChunks.length * audioChunks[0].length;
+                recordedBuffer = audioContext.createBuffer(1, bufferLength, audioContext.sampleRate);
+                const channelData = recordedBuffer.getChannelData(0);
+                
+                let offset = 0;
+                for (let i = 0; i < audioChunks.length; i++) {
+                    channelData.set(audioChunks[i], offset);
+                    offset += audioChunks[i].length;
+                }
+                
+                // Phase 5: The "Pop" Fix (Fade In/Out)
+                const fadeDuration = 0.01; // 0.01 seconds
+                const fadeSamples = Math.floor(fadeDuration * audioContext.sampleRate);
+                const totalSamples = channelData.length;
+                
+                if (totalSamples > fadeSamples * 2) { // Ensure buffer is long enough
+                    // Fade In
+                    for (let i = 0; i < fadeSamples; i++) {
+                        // Linear ramp 0 -> 1
+                        channelData[i] *= (i / fadeSamples);
+                    }
+                    
+                    // Fade Out
+                    for (let i = 0; i < fadeSamples; i++) {
+                        // Linear ramp 1 -> 0
+                        // index from end: totalSamples - 1 - i
+                        // value: i / fadeSamples (decreasing as we go further back? No, i=0 is end, i=fadeSamples is away)
+                        // Actually easier loop: from totalSamples - fadeSamples to totalSamples
+                        const index = totalSamples - fadeSamples + i;
+                        // For i=0 (start of fade out), factor should be 1.
+                        // For i=fadeSamples-1 (end of file), factor should be 0.
+                        const factor = 1 - (i / fadeSamples);
+                        channelData[index] *= factor;
+                    }
+                }
+                
+                console.log("Audio Buffer created:", recordedBuffer);
+                
+                // Phase 3: Immediate Playback
+                startLooping();
+            } else {
+                 statusMessage.textContent = "Stopped. No audio recorded.";
+                 recordBtn.disabled = false;
+                 stopBtn.disabled = true;
+            }
+            recordBtn.classList.remove('recording');
+        }
+
+        function startLooping() {
+            if (!recordedBuffer) return;
+
+            // Stop any previous loop
+            if (loopSource) {
+                 try { loopSource.stop(); } catch(e){}
+            }
+
+            loopSource = audioContext.createBufferSource();
+            loopSource.buffer = recordedBuffer;
+            loopSource.loop = true;
+            loopSource.connect(audioContext.destination);
+            
+            // Re-setup visualizer
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = 2048;
+            loopSource.connect(analyser);
+            drawVisualizer();
+
+            loopSource.start(0);
+            isLooping = true;
+            document.body.classList.add('looping-state');
+            statusMessage.textContent = "Looping...";
+            
+            // Update UI
+            recordBtn.disabled = true;
+            stopBtn.disabled = false; // Enabled to allow "Pause" via Stop button if we want
+            stopBtn.innerText = "Pause Loop (Space)";
+            recordBtn.innerText = "Record";
+            clearBtn.disabled = false;
+        }
+
+        // New Helper: Pause Loop without clearing buffer
+        function stopLoopPlayback() {
+            if (loopSource) {
+                try { loopSource.stop(); } catch(e){}
+                loopSource = null;
+            }
+            isLooping = false;
+            document.body.classList.remove('looping-state');
+            statusMessage.textContent = "Paused. Press Space to Resume.";
+            stopBtn.innerText = "Resume Loop (Space)";
+        }
+
+        function clearLoop() {
+            if (loopSource) {
+                try { loopSource.stop(); } catch(e){}
+                loopSource = null;
+            }
+            
+            audioChunks = [];
+            recordedBuffer = null;
+            isLooping = false;
+            document.body.classList.remove('looping-state');
+            document.body.classList.remove('recording-state'); // Just in case
+            
+            if (animationId) cancelAnimationFrame(animationId);
+            canvasCtx.fillStyle = 'black';
+            canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Update UI
+            recordBtn.disabled = false;
+            stopBtn.disabled = true;
+            clearBtn.disabled = true;
+            recordBtn.innerText = "Record (Space)";
+            stopBtn.innerText = "Stop/Loop (Space)";
+            statusMessage.textContent = "Cleared. Ready.";
+        }
+
+
+        function drawVisualizer() {
+            animationId = requestAnimationFrame(drawVisualizer);
+            if (!analyser) return;
+
+            const bufferLength = analyser.frequencyBinCount;
+            const dataArray = new Uint8Array(bufferLength);
+            analyser.getByteTimeDomainData(dataArray);
+
+            canvasCtx.fillStyle = 'rgb(20, 20, 20)';
+            canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
+
+            canvasCtx.lineWidth = 2;
+            canvasCtx.strokeStyle = 'rgb(0, 255, 0)';
+
+            canvasCtx.beginPath();
+
+            const sliceWidth = canvas.width * 1.0 / bufferLength;
+            let x = 0;
+
+            for (let i = 0; i < bufferLength; i++) {
+                const v = dataArray[i] / 128.0;
+                const y = v * canvas.height / 2;
+
+                if (i === 0) {
+                    canvasCtx.moveTo(x, y);
+                } else {
+                    canvasCtx.lineTo(x, y);
+                }
+
+                x += sliceWidth;
+            }
+
+            canvasCtx.lineTo(canvas.width, canvas.height / 2);
+            canvasCtx.stroke();
+        }
+
+        // --- Controls ---
+
+        // Mouse Controls
+        recordBtn.addEventListener('click', () => {
+             if (!isRecording) startRecording();
+        });
+
+        stopBtn.addEventListener('click', () => {
+            if (isRecording) {
+                stopRecording();
+            } else if (isLooping) {
+                stopLoopPlayback();
+            } else if (recordedBuffer && !isLooping) {
+                startLooping();
+            }
+        });
+
+        clearBtn.addEventListener('click', () => {
+            clearLoop();
+        });
+
+        // Keyboard Controls (Phase 4)
+        document.addEventListener('keydown', (e) => {
+            if (e.code === 'Space') {
+                e.preventDefault(); // Prevent scrolling
+                
+                if (isRecording) {
+                    // Recording -> Stop & Loop
+                    stopRecording();
+                } else if (isLooping) {
+                    // Looping -> Pause
+                    stopLoopPlayback();
+                } else if (recordedBuffer) {
+                    // Paused -> Resume Loop
+                    startLooping();
+                } else {
+                    // Idle -> Start Recording
+                    startRecording();
+                }
+            } else if (e.code === 'Escape') {
+                e.preventDefault();
+                clearLoop();
+            }
+        });
+
+
+    </script>
+</body>
+</html>
