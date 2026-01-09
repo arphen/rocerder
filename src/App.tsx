@@ -1,11 +1,18 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import './App.css';
 
+interface SavedLoop {
+  id: number;
+  name: string;
+  buffer: AudioBuffer;
+}
+
 function App() {
   const [status, setStatus] = useState('Ready (Click Record to start mic)');
   const [isRecording, setIsRecording] = useState(false);
   const [isLooping, setIsLooping] = useState(false);
   const [hasBuffer, setHasBuffer] = useState(false);
+  const [savedLoops, setSavedLoops] = useState<SavedLoop[]>([]);
 
   // Audio Context Refs
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -17,6 +24,9 @@ function App() {
   const audioChunksRef = useRef<Float32Array[]>([]);
   const recordedBufferRef = useRef<AudioBuffer | null>(null);
   const animationIdRef = useRef<number | null>(null);
+  const savedLoopSourcesRef = useRef<Map<number, AudioBufferSourceNode>>(
+    new Map()
+  );
 
   // Canvas Ref
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -267,6 +277,98 @@ function App() {
     setStatus('Cleared. Ready.');
   }, []);
 
+  const saveLoop = useCallback(() => {
+    if (!recordedBufferRef.current) return;
+
+    const newLoop: SavedLoop = {
+      id: Date.now(),
+      name: `Loop ${savedLoops.length + 1}`,
+      buffer: recordedBufferRef.current,
+    };
+
+    setSavedLoops((prev) => [...prev, newLoop]);
+    setStatus(`Saved ${newLoop.name}`);
+  }, [savedLoops.length]);
+
+  const playSavedLoop = useCallback((loop: SavedLoop) => {
+    const ctx = audioContextRef.current;
+    if (!ctx) return;
+
+    // If already playing this loop, stop it
+    if (savedLoopSourcesRef.current.has(loop.id)) {
+      const source = savedLoopSourcesRef.current.get(loop.id);
+      try {
+        source?.stop();
+      } catch {
+        /* ignore */
+      }
+      savedLoopSourcesRef.current.delete(loop.id);
+      // Force re-render to update specific button state if we tracked it per loop
+      // For now we just use generic re-render from state change if any.
+      // Since we don't store "isPlaying" in state for each loop, UI won't update automatically.
+      // We should ideally persist playback state.
+      // Let's just create a playing set
+      setSavedLoops((prev) => [...prev]); // trigger render
+      return;
+    }
+
+    const source = ctx.createBufferSource();
+    source.buffer = loop.buffer;
+    source.loop = true;
+    source.connect(ctx.destination);
+    source.start(0);
+
+    savedLoopSourcesRef.current.set(loop.id, source);
+    source.onended = () => {
+      savedLoopSourcesRef.current.delete(loop.id);
+      setSavedLoops((prev) => [...prev]); // trigger render
+    };
+    setSavedLoops((prev) => [...prev]); // trigger render
+  }, []);
+
+  const isSavedLoopPlaying = useCallback((id: number) => {
+    return savedLoopSourcesRef.current.has(id);
+  }, []);
+
+  const PlayButton = ({
+    loopId,
+    onClick,
+  }: {
+    loopId: number;
+    onClick: () => void;
+  }) => {
+    // Accessing ref in render is bad practice but we force update parent anyway.
+    // Better to just let parent pass boolean.
+    // But parent (map loop) doesn't know either unless we track state.
+    // Let's just suppress the lint rule here effectively or accept it
+    // because we trigger re-renders on savedLoops array update which happens on play/stop.
+    // However, we need to read it.
+    const playing = isSavedLoopPlaying(loopId);
+    return (
+      <button
+        onClick={onClick}
+        style={{
+          marginRight: '10px',
+          backgroundColor: playing ? '#1b5e20' : '#444',
+        }}
+      >
+        {playing ? 'Stop' : 'Play'}
+      </button>
+    );
+  };
+
+  const deleteSavedLoop = (id: number) => {
+    if (savedLoopSourcesRef.current.has(id)) {
+      try {
+        savedLoopSourcesRef.current.get(id)?.stop();
+      } catch {
+        /* ignore */
+      }
+      savedLoopSourcesRef.current.delete(id);
+    }
+    setSavedLoops((prev) => prev.filter((l) => l.id !== id));
+  };
+
   // Keyboard controls
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -339,11 +441,51 @@ function App() {
         >
           Clear (Esc)
         </button>
+
+        <button onClick={saveLoop} disabled={!hasBuffer}>
+          Save Loop
+        </button>
       </div>
 
       <canvas ref={canvasRef} width={800} height={200} />
 
       <div className="status">{status}</div>
+
+      {savedLoops.length > 0 && (
+        <div style={{ marginTop: '30px', width: '100%', maxWidth: '600px' }}>
+          <h3>Saved Loops Library</h3>
+          <ul style={{ listStyle: 'none', padding: 0 }}>
+            {savedLoops.map((loop) => (
+              <li
+                key={loop.id}
+                style={{
+                  background: '#333',
+                  margin: '10px 0',
+                  padding: '10px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  borderRadius: '4px',
+                }}
+              >
+                <span>{loop.name}</span>
+                <div>
+                  <PlayButton
+                    loopId={loop.id}
+                    onClick={() => playSavedLoop(loop)}
+                  />
+                  <button
+                    onClick={() => deleteSavedLoop(loop.id)}
+                    style={{ backgroundColor: '#d32f2f' }}
+                  >
+                    Delete
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }
