@@ -13,6 +13,7 @@ function App() {
   const [isLooping, setIsLooping] = useState(false);
   const [hasBuffer, setHasBuffer] = useState(false);
   const [savedLoops, setSavedLoops] = useState<SavedLoop[]>([]);
+  const [loopVolume, setLoopVolume] = useState(2.0);
 
   // Audio Context Refs
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -28,22 +29,62 @@ function App() {
     new Map()
   );
 
+  // Playback chain (lets us boost quiet recordings safely)
+  const masterGainRef = useRef<GainNode | null>(null);
+  const masterCompressorRef = useRef<DynamicsCompressorNode | null>(null);
+  const playbackAnalyserRef = useRef<AnalyserNode | null>(null);
+
   // Canvas Ref
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  const initAudio = async () => {
+  const initAudio = useCallback(async () => {
     if (!audioContextRef.current) {
       const AudioContextClass =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext })
           .webkitAudioContext;
-      audioContextRef.current = new AudioContextClass();
+      audioContextRef.current = new AudioContextClass({
+        latencyHint: 'interactive',
+      });
     }
+
+    // Ensure master playback chain exists
+    if (audioContextRef.current && !masterGainRef.current) {
+      const ctx = audioContextRef.current;
+      const gain = ctx.createGain();
+      gain.gain.value = loopVolume;
+
+      // Playback analyser sits in the output chain so the waveform always works while looping.
+      const playbackAnalyser = ctx.createAnalyser();
+      playbackAnalyser.fftSize = 2048;
+
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -18;
+      compressor.knee.value = 24;
+      compressor.ratio.value = 6;
+      compressor.attack.value = 0.003;
+      compressor.release.value = 0.25;
+
+      gain.connect(playbackAnalyser);
+      playbackAnalyser.connect(compressor);
+      compressor.connect(ctx.destination);
+
+      masterGainRef.current = gain;
+      masterCompressorRef.current = compressor;
+      playbackAnalyserRef.current = playbackAnalyser;
+    }
+
     if (audioContextRef.current.state === 'suspended') {
       await audioContextRef.current.resume();
     }
     return audioContextRef.current;
-  };
+  }, [loopVolume]);
+
+  useEffect(() => {
+    if (masterGainRef.current) {
+      masterGainRef.current.gain.value = loopVolume;
+    }
+  }, [loopVolume]);
 
   const drawVisualizer = useCallback(() => {
     function draw() {
@@ -104,16 +145,15 @@ function App() {
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.loop = true;
-    source.connect(ctx.destination);
-
-    // Connect to visualiser
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 2048;
-    source.connect(analyser);
-    analyserRef.current = analyser;
+    source.connect(masterGainRef.current ?? ctx.destination);
 
     loopSourceRef.current = source;
     source.start(0);
+
+    // Visualize playback output - set analyser BEFORE starting visualizer
+    if (playbackAnalyserRef.current) {
+      analyserRef.current = playbackAnalyserRef.current;
+    }
 
     setIsLooping(true);
     setStatus('Looping...');
@@ -159,6 +199,20 @@ function App() {
         offset += chunks[i].length;
       }
 
+      // Normalize: find peak and scale to ~0.9 max to use full dynamic range
+      let peak = 0;
+      for (let i = 0; i < channelData.length; i++) {
+        const abs = Math.abs(channelData[i]);
+        if (abs > peak) peak = abs;
+      }
+      if (peak > 0.001) {
+        const normalizeFactor = 0.9 / peak;
+        console.log('Normalizing audio: peak was', peak.toFixed(4), ', boosting by', normalizeFactor.toFixed(2) + 'x');
+        for (let i = 0; i < channelData.length; i++) {
+          channelData[i] *= normalizeFactor;
+        }
+      }
+
       // Fade In/Out (Pop Fix)
       const fadeDuration = 0.01;
       const fadeSamples = Math.floor(fadeDuration * ctx.sampleRate);
@@ -191,9 +245,25 @@ function App() {
       const ctx = await initAudio();
       setStatus('Requesting microphone...');
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Important for instruments: disable WebRTC voice processing that can cause
+      // warble/time-stretching ("slow" sound), pumping, and distortion.
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
       setStatus('Recording...');
       mediaStreamRef.current = stream;
+
+      // Helpful debug info (visible in devtools) if something still sounds off.
+      const track = stream.getAudioTracks()[0];
+      if (track) {
+        console.log('Mic settings:', track.getSettings());
+        console.log('AudioContext sampleRate:', ctx.sampleRate);
+      }
 
       // Reset State
       audioChunksRef.current = [];
@@ -234,7 +304,7 @@ function App() {
       console.error(err);
       setStatus('Error: ' + (err instanceof Error ? err.message : String(err)));
     }
-  }, [drawVisualizer]);
+  }, [drawVisualizer, initAudio]);
 
   const stopLoopPlayback = useCallback(() => {
     if (loopSourceRef.current) {
@@ -315,8 +385,15 @@ function App() {
     const source = ctx.createBufferSource();
     source.buffer = loop.buffer;
     source.loop = true;
-    source.connect(ctx.destination);
+    source.connect(masterGainRef.current ?? ctx.destination);
     source.start(0);
+
+    // Visualize playback output
+    if (playbackAnalyserRef.current) {
+      analyserRef.current = playbackAnalyserRef.current;
+      if (animationIdRef.current) cancelAnimationFrame(animationIdRef.current);
+      drawVisualizer();
+    }
 
     savedLoopSourcesRef.current.set(loop.id, source);
     source.onended = () => {
@@ -324,7 +401,7 @@ function App() {
       setSavedLoops((prev) => [...prev]); // trigger render
     };
     setSavedLoops((prev) => [...prev]); // trigger render
-  }, []);
+  }, [drawVisualizer]);
 
   const isSavedLoopPlaying = useCallback((id: number) => {
     return savedLoopSourcesRef.current.has(id);
@@ -445,6 +522,22 @@ function App() {
         <button onClick={saveLoop} disabled={!hasBuffer}>
           Save Loop
         </button>
+
+        <label style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <span style={{ fontSize: '0.95rem', color: '#ddd' }}>Loop Volume</span>
+          <input
+            type="range"
+            min={0}
+            max={3}
+            step={0.01}
+            value={loopVolume}
+            onChange={(e) => setLoopVolume(Number(e.target.value))}
+            style={{ width: '160px' }}
+          />
+          <span style={{ width: '3ch', textAlign: 'right', color: '#ddd' }}>
+            {loopVolume.toFixed(2)}
+          </span>
+        </label>
       </div>
 
       <canvas ref={canvasRef} width={800} height={200} />

@@ -65,8 +65,8 @@ button.recording {
 canvas {
   background-color: #000;
   border-radius: 4px;
-  width: 100%;
-  max-width: 800px;
+  /* Use explicit pixel dimensions to avoid CSS scaling issues with canvas drawing */
+  width: 800px;
   height: 200px;
   border: 1px solid #333;
   margin-top: 20px;
